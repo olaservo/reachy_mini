@@ -72,24 +72,37 @@ class VolumeControl(ABC):
         then the Reachy Mini card, else ``None`` for the platform default.
         """
         if selected:
-            sel = selected.lower()
             for device_id, name in devices.items():
-                lowered = name.lower()
-                if sel in lowered or lowered in sel:
+                if VolumeControl._matches(selected, name):
                     return device_id, name
         for device_id, name in devices.items():
             if any(card in name.lower() for card in SOUND_CARD_NAMES):
                 return device_id, name
         return None
 
+    @staticmethod
+    def _matches(selected: str, name: str) -> bool:
+        """Whether a device name is the selected one (substring, either way)."""
+        sel, lowered = selected.lower(), name.lower()
+        return sel in lowered or lowered in sel
+
     def _resolve(self) -> tuple[AudioDevice, AudioDevice]:
-        """Return the cached devices, re-resolving when the selection changes."""
+        """Return the cached devices, re-resolving when the selection changes.
+
+        A fallback is not cached: a selected device that is absent (a Bluetooth
+        speaker that is switched off) resolves to the built-in card, and must
+        resolve again once it connects under the same name.
+        """
         targets = self._selected_targets()
         cached = self._cached_devices
         if cached is None or self._cached_targets != targets:
             cached = self._get_input_output_devices(*targets)
-            self._cached_devices = cached
-            self._cached_targets = targets
+            found = all(
+                target is None or self._matches(target, device.name)
+                for target, device in zip(targets, cached)
+            )
+            self._cached_devices = cached if found else None
+            self._cached_targets = targets if found else None
         return cached
 
     @property
