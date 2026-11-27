@@ -61,7 +61,10 @@ from reachy_mini.media.device_detection import (
     get_audio_device,
     get_video_device,
 )
-from reachy_mini.media.gstreamer_utils import handle_default_bus_message
+from reachy_mini.media.gstreamer_utils import (
+    SoundPlaybin,
+    handle_default_bus_message,
+)
 from reachy_mini.media.webrtc_utils import TurnCredentials, split_for_data_channel
 from reachy_mini.motion.head_wobbler import HeadWobbler, SpeechOffsets
 from reachy_mini.utils.constants import ASSETS_ROOT_PATH
@@ -111,6 +114,11 @@ MIC_REOPEN_RESET_S = 60.0
 PIPELINE_RESTART_DELAY_S = 1
 PIPELINE_RESTART_LIMIT = 3
 PIPELINE_RESTART_WINDOW_S = 60.0
+
+# How long `start()` waits for an asynchronous PLAYING to settle. A busy
+# camera fails synchronously with libcamerasrc, but only once the state change
+# completes with mfvideosrc (Windows), which takes well under a second.
+PIPELINE_START_TIMEOUT_S = 5
 
 
 @dataclass
@@ -266,6 +274,9 @@ class GstMediaServer:
     # both when building the pipeline and when flushing it (clear_incoming_audio).
     INCOMING_AUDIO_SRC_NAME = "audio_in"
 
+    # Fired once the restart budget is spent (see set_gave_up_handler).
+    _on_gave_up: Optional[Callable[[], None]] = None
+
     def __init__(
         self,
         log_level: str = "INFO",
@@ -292,7 +303,6 @@ class GstMediaServer:
         self._logger = logging.getLogger(__name__)
         self._logger.setLevel(log_level)
         self._log_level = log_level
-        self._sim_mode = sim_mode
 
         Gst.init([])
         self._loop = GLib.MainLoop()
@@ -401,7 +411,7 @@ class GstMediaServer:
         # writes) so contention is negligible.
         self._peer_states_lock = Lock()
         self._incoming_audio: Dict[str, Dict[str, Any]] = {}
-        self._playbin: Optional[Gst.Element] = None
+        self._sound = SoundPlaybin(self._logger, on_end=self._on_sound_end)
         self._head_wobbler: Optional[HeadWobbler] = None
         self._pipeline_playback: Optional[Gst.Pipeline] = None
         # Software AEC: set in _configure_audio; the probe is created there and
@@ -886,19 +896,6 @@ class GstMediaServer:
             "webrtcbin": webrtcbin,  # identity only: which session owns it
         }
         self._logger.info(f"Audio playback pipeline started for peer {peer_id}")
-
-    def _on_playback_bus_message(
-        self, bus: Gst.Bus, msg: Gst.Message, peer_id: str
-    ) -> bool:
-        """Handle messages from a per-peer audio playback pipeline."""
-        if msg.type == Gst.MessageType.ERROR:
-            err, debug = msg.parse_error()
-            self._logger.error(f"Audio playback error for {peer_id}: {err} {debug}")
-            return False
-        if msg.type == Gst.MessageType.EOS:
-            self._logger.info(f"Audio playback EOS for {peer_id}")
-            return False
-        return True
 
     def _cleanup_incoming_audio(
         self, peer_id: str, webrtcbin: Optional[Gst.Element] = None
@@ -1597,6 +1594,11 @@ class GstMediaServer:
                 f"Media pipeline failed {PIPELINE_RESTART_LIMIT} times within "
                 f"{PIPELINE_RESTART_WINDOW_S:g}s, not restarting it again"
             )
+            # Release the hardware and report it stopped (`is_running`), so
+            # the daemon's acquire_media() can start it again later.
+            self.stop()
+            if self._on_gave_up is not None:
+                self._on_gave_up()
             return
 
         self._pipeline_restart_times.append(now)
@@ -1619,7 +1621,10 @@ class GstMediaServer:
             # since the restart was scheduled.
             if self._pipeline_running:
                 self.stop()
-                self.start()
+                if not self.start():
+                    # Not running, so its bus ERROR won't retry: retry here.
+                    self._pipeline_running = True
+                    self._schedule_pipeline_restart()
         except Exception:
             self._logger.exception("Media pipeline restart failed, media stays stopped")
         finally:
@@ -1656,10 +1661,20 @@ class GstMediaServer:
             audiosrc.set_property("device", audiosrc.get_property("device"))
         return False
 
-    def start(self) -> None:
+    @property
+    def is_running(self) -> bool:
+        """Whether the pipeline is started (False after a failed start or stop())."""
+        return self._pipeline_running
+
+    def start(self) -> bool:
         """Start the pipeline, rebuilding it from scratch after a stop().
 
         The first start reuses the pipeline built in __init__.
+
+        Returns:
+            False when the pipeline refused to start (e.g. the camera is still
+            held by another process); it is then left stopped.
+
         """
         with self._pipeline_lock:
             if self._pipeline_needs_rebuild:
@@ -1669,9 +1684,21 @@ class GstMediaServer:
                 self._pipeline_needs_rebuild = False
             else:
                 self._logger.debug("Starting WebRTC")
-            self._pipeline_sender.set_state(Gst.State.PLAYING)
+            ret = self._pipeline_sender.set_state(Gst.State.PLAYING)
+            if ret == Gst.StateChangeReturn.ASYNC:
+                # mfvideosrc only reports a camera held by another process
+                # once the state change completes.
+                ret = self._pipeline_sender.get_state(
+                    PIPELINE_START_TIMEOUT_S * Gst.SECOND
+                )[0]
+            if ret == Gst.StateChangeReturn.FAILURE:
+                self._logger.error("Media pipeline failed to start")
+                self._pipeline_sender.set_state(Gst.State.NULL)
+                self._pipeline_needs_rebuild = True
+                return False
             self._pipeline_running = True
         GLib.timeout_add_seconds(5, self._dump_latency)
+        return True
 
     def stop(self) -> None:
         """Stop the pipeline and release all hardware (camera, audio)."""
@@ -1717,9 +1744,6 @@ class GstMediaServer:
         else:
             file_path = sound_file
 
-        if self._playbin is not None:
-            self._playbin.set_state(Gst.State.NULL)
-
         playbin = Gst.ElementFactory.make("playbin", "player")
         if not playbin:
             raise RuntimeError("Failed to create playbin element")
@@ -1741,8 +1765,7 @@ class GstMediaServer:
             self._head_wobbler.reset()
             self._head_wobbler.start()
 
-        self._playbin = playbin
-        playbin.set_state(Gst.State.PLAYING)
+        self._sound.play(playbin)
         return True
 
     def stop_sound(self) -> None:
@@ -1750,9 +1773,11 @@ class GstMediaServer:
 
         If no sound is currently playing this is a no-op.
         """
-        if self._playbin is not None:
-            self._playbin.set_state(Gst.State.NULL)
-            self._playbin = None
+        self._sound.stop()
+
+    def _on_sound_end(self) -> None:
+        if self._head_wobbler is not None:
+            self._head_wobbler.stop()
 
     def _build_audiosink_element(self) -> Optional[Gst.Element]:
         """Build a platform-aware audio sink GStreamer element.
@@ -1940,6 +1965,13 @@ class GstMediaServer:
         loop before touching shared state.
         """
         self._on_peer_disconnect = handler
+
+    def set_gave_up_handler(self, handler: Callable[[], None]) -> None:
+        """Set a callback fired when the pipeline is stopped after too many failures.
+
+        Runs on the GLib thread: hop to your own thread or loop for I/O.
+        """
+        self._on_gave_up = handler
 
     def set_session_failed_handler(
         self,

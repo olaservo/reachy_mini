@@ -260,13 +260,6 @@ class Backend:
         self.is_recording = False  # Flag to indicate if recording is active
         self.recorded_data: list[dict[str, Any]] = []  # List to store recorded data
 
-        # variables to store the last computed head joint positions and pose
-        self._last_target_body_yaw: float | None = (
-            None  # Last body yaw used in IK computations
-        )
-        self._last_target_head_pose: Annotated[NDArray[np.float64], (4, 4)] | None = (
-            None  # Last head pose used in IK computations
-        )
         self.target_head_joint_current: Annotated[NDArray[np.float64], (7,)] | None = (
             None  # Placeholder for head joint torque
         )
@@ -274,19 +267,11 @@ class Backend:
 
         self.is_shutting_down = False
 
-        # Tolerance for kinematics computations
-        # For Forward kinematics (around 0.25deg)
-        # - FK is calculated at each timestep and is susceptible to noise
-        self._fk_kin_tolerance = 1e-3  # rads
-        # For Inverse kinematics (around 0.5mm and 0.1 degrees)
-        # - IK is calculated only when the head pose is set by the user
-        self._ik_kin_tolerance = {
-            "rad": 2e-3,  # rads
-            "m": 0.5e-3,  # m
-        }
-
         # Recording lock to guard buffer swaps and appends
         self._rec_lock = threading.Lock()
+
+        # Monotonic time of the last IK error logged by the control loop.
+        self._last_ik_error_log = float("-inf")
 
         # Reference to the media server for play_sound delegation.
         # Set via setup_media_server().
@@ -607,6 +592,13 @@ class Backend:
         """Latest IMU reading; None on backends without an IMU."""
         return None
 
+    def _log_ik_error(self, e: ValueError) -> None:
+        """Log an IK error from the control loop, at most once every 0.5 s."""
+        now = time.monotonic()
+        if now - self._last_ik_error_log >= 0.5:
+            self._last_ik_error_log = now
+            self.logger.warning(f"IK error: {e}")
+
     def update_target_head_joints_from_ik(
         self,
         pose: Annotated[NDArray[np.float64], (4, 4)] | None = None,
@@ -652,10 +644,6 @@ class Backend:
         joints = self.head_kinematics.ik(pose, body_yaw=body_yaw)
         if joints is None or np.any(np.isnan(joints)):
             raise ValueError("WARNING: Collision detected or head pose not achievable!")
-
-        # update the target head pose and body yaw
-        self._last_target_head_pose = pose
-        self._last_target_body_yaw = body_yaw
 
         self.target_head_joint_positions = joints
 
