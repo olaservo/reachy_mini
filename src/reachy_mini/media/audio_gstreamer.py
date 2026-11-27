@@ -61,6 +61,7 @@ from typing import Any, Optional
 
 import numpy as np
 
+from reachy_mini.media.alsa_devices import selected_alsa_pcm
 from reachy_mini.media.audio_base import (
     AEC_PROBE_NAME,
     AEC_RATE,
@@ -134,6 +135,8 @@ class GStreamerAudio(AudioBase):
 
         # Resolved sink id, looked up once per instance (see _sink_device_id).
         self._resolved_sink_id: Any = _UNRESOLVED
+        # True when that id is an ALSA PCM (see alsa_devices), not a PipeWire node.
+        self._resolved_alsa = False
 
         self._head_wobbler: Optional[HeadWobbler] = None
 
@@ -177,6 +180,10 @@ class GStreamerAudio(AudioBase):
             audiosrc = Gst.ElementFactory.make("alsasrc")
             audiosrc.set_property("device", "reachymini_audio_src")
             self.logger.info("Using .asoundrc audio source: reachymini_audio_src")
+        elif (alsa_pcm := selected_alsa_pcm("input", self._input_device)) is not None:
+            audiosrc = Gst.ElementFactory.make("alsasrc")
+            audiosrc.set_property("device", alsa_pcm)
+            self.logger.info("Using ALSA audio source: %s", alsa_pcm)
         else:
             id_audio_card = get_audio_device(
                 "Source", target_name=self._input_device or DEFAULT_AUDIO_TARGET
@@ -279,15 +286,23 @@ class GStreamerAudio(AudioBase):
         is sufficient, and playback never re-enumerates.
         """
         if self._resolved_sink_id is _UNRESOLVED:
-            self._resolved_sink_id = get_audio_device(
-                "Sink", target_name=self._output_device or DEFAULT_AUDIO_TARGET
-            )
+            alsa_pcm = selected_alsa_pcm("output", self._output_device)
+            if alsa_pcm is not None:
+                self._resolved_sink_id = alsa_pcm
+                self._resolved_alsa = True
+            else:
+                self._resolved_sink_id = get_audio_device(
+                    "Sink", target_name=self._output_device or DEFAULT_AUDIO_TARGET
+                )
         resolved: Optional[str] = self._resolved_sink_id
         return resolved
 
     @staticmethod
     def _audiosink_spec(
-        resolved_id: Optional[str], system: str, has_asoundrc: bool
+        resolved_id: Optional[str],
+        system: str,
+        has_asoundrc: bool,
+        alsa: bool = False,
     ) -> tuple[str, Optional[tuple[str, str]]]:
         """Choose ``(factory, (property, value) | None)`` for the playback sink.
 
@@ -301,7 +316,11 @@ class GStreamerAudio(AudioBase):
         unlike a ``pulsesink`` pointed at a missing node (whose pulse client
         spins trying to connect, leaks FDs, and can abort the process) or
         ``autoaudiosink`` (which lands on the silent PipeWire default).
+
+        ``alsa`` means ``resolved_id`` is an ALSA PCM from the ALSA route.
         """
+        if alsa and resolved_id is not None:
+            return "alsasink", ("device", resolved_id)
         if resolved_id is None:
             if has_asoundrc:
                 return "alsasink", ("device", "reachymini_audio_sink")
@@ -324,10 +343,14 @@ class GStreamerAudio(AudioBase):
             factory, prop = "alsasink", ("device", "reachymini_audio_sink")
             self.logger.info("Using .asoundrc audio sink: reachymini_audio_sink")
         else:
+            sink_id = self._sink_device_id()
             factory, prop = self._audiosink_spec(
-                self._sink_device_id(), platform.system(), has_reachymini_asoundrc()
+                sink_id,
+                platform.system(),
+                has_reachymini_asoundrc(),
+                alsa=self._resolved_alsa,
             )
-            if factory == "alsasink":
+            if factory == "alsasink" and sink_id is None:
                 # Selected device unresolved -> fell back to the built-in sink.
                 self.logger.warning(
                     "Selected output %r not found (PipeWire unhealthy?); "

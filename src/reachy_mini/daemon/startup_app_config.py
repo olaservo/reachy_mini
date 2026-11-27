@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 _STARTUP_APP_KEY = "startup_app"
 _AUDIO_INPUT_KEY = "selected_audio_input"
 _AUDIO_OUTPUT_KEY = "selected_audio_output"
+_AUDIO_BACKEND_KEY = "audio_backend"
 _EQ_KEY = "speaker_eq_gains"
 _TURN_KEY = "turn_enabled"
 _FIRST_WAKE_UP_KEY = "first_wake_up_completed"
@@ -146,6 +147,14 @@ def set_selected_audio_output(name: str | None) -> None:
     live enumeration on each daemon start.
     """
     _set_str(_AUDIO_OUTPUT_KEY, name)
+
+
+def get_audio_backend() -> str | None:
+    """Return the forced audio selection backend ("alsa" or "pipewire"), or None.
+
+    Unset means automatic: see ``reachy_mini.media.alsa_devices``.
+    """
+    return _get_str(_AUDIO_BACKEND_KEY)
 
 
 def get_speaker_eq_gains() -> list[float] | None:

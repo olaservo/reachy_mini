@@ -42,6 +42,7 @@ from reachy_mini.daemon.utils import (
     SimulationMode,
     is_local_camera_available,
 )
+from reachy_mini.media.alsa_devices import selected_alsa_pcm
 from reachy_mini.media.audio_base import (
     AEC_CHANNELS,
     AEC_PROBE_NAME,
@@ -1524,6 +1525,13 @@ class GstMediaServer:
             self._logger.info("Using ALSA device reachymini_audio_src for capture.")
             return audiosrc
 
+        alsa_pcm = selected_alsa_pcm("input", selected)
+        if alsa_pcm is not None:
+            audiosrc = Gst.ElementFactory.make("alsasrc")
+            audiosrc.set_property("device", alsa_pcm)
+            self._logger.info(f"Using ALSA device {alsa_pcm} for capture.")
+            return audiosrc
+
         id_audio_card = get_audio_device(
             "Source", target_name=selected or DEFAULT_AUDIO_TARGET
         )
@@ -1800,6 +1808,13 @@ class GstMediaServer:
             audiosink = Gst.ElementFactory.make("alsasink")
             audiosink.set_property("device", "reachymini_audio_sink")
             self._logger.info("Using ALSA device reachymini_audio_sink for playback.")
+            return audiosink
+
+        alsa_pcm = selected_alsa_pcm("output", selected)
+        if alsa_pcm is not None:
+            audiosink = Gst.ElementFactory.make("alsasink")
+            audiosink.set_property("device", alsa_pcm)
+            self._logger.info(f"Using ALSA device {alsa_pcm} for playback.")
             return audiosink
 
         id_audio_card = get_audio_device(

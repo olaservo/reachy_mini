@@ -185,6 +185,11 @@ class TestAudiosinkSpec:
             "bluez_output.AA_BB.1", "Linux", True
         ) == ("pulsesink", ("device", "bluez_output.AA_BB.1"))
 
+    def test_alsa_route_uses_alsasink_on_the_resolved_pcm(self) -> None:
+        assert GStreamerAudio._audiosink_spec(
+            "sysdefault:CARD=Device", "Linux", True, alsa=True
+        ) == ("alsasink", ("device", "sysdefault:CARD=Device"))
+
     def test_resolved_windows_uses_wasapi(self) -> None:
         assert GStreamerAudio._audiosink_spec("id-1", "Windows", True) == (
             "wasapi2sink",

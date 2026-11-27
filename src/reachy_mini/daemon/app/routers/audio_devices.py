@@ -6,6 +6,9 @@ chosen PipeWire node — so it reaches USB cards and Bluetooth speakers alike. W
 no selection, playback falls back to the stock ``~/.asoundrc`` path (``alsasink``
 on the built-in XMOS card), which keeps that chip's hardware echo cancellation.
 
+On a Wireless without PipeWire the same routes list and resolve devices through
+ALSA instead (see :mod:`reachy_mini.media.alsa_devices`).
+
 Selections are persisted (see :mod:`reachy_mini.daemon.startup_app_config`) so an
 external speaker chosen once survives a daemon restart or reboot.
 
@@ -139,6 +142,16 @@ def _has_hardware_aec(device) -> bool:  # type: ignore[no-untyped-def]
 
 def list_audio_devices(device_class: str) -> list[AudioDevice]:
     """List selectable devices for a GStreamer class (Audio/Source or Audio/Sink)."""
+    from reachy_mini.media.alsa_devices import alsa_backend_active, list_alsa_devices
+
+    if alsa_backend_active():
+        return [
+            AudioDevice(name=device.name, aec=device.aec)
+            for device in list_alsa_devices(
+                "output" if device_class == "Audio/Sink" else "input"
+            )
+        ]
+
     devices: list[AudioDevice] = []
     seen: set[str] = set()
     for device in _filtered_devices(device_class):
